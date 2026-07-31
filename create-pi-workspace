@@ -108,10 +108,10 @@ apply_github_merge_policy() {
   local slug="$1" policy
   print -- "Applying GitHub merge policy to $slug"
   gh api --method PATCH "repos/$slug" \
-    -f allow_squash_merge=true \
-    -f allow_merge_commit=false \
-    -f allow_rebase_merge=false \
-    -f delete_branch_on_merge=true >/dev/null
+    -F allow_squash_merge=true \
+    -F allow_merge_commit=false \
+    -F allow_rebase_merge=false \
+    -F delete_branch_on_merge=true >/dev/null
   policy="$(gh api "repos/$slug")"
   node -e '
 const policy = JSON.parse(process.argv[1]);

@@ -52,7 +52,7 @@ run_fresh() {
 
 run_fresh "$tmp/default" alpha $'\n\n'
 grep -F 'repo create mateotiedra/alpha --public --source=alpha-0 --remote=origin --push' "$log" >/dev/null
-grep -F 'api --method PATCH repos/mateotiedra/alpha -f allow_squash_merge=true -f allow_merge_commit=false -f allow_rebase_merge=false -f delete_branch_on_merge=true' "$log" >/dev/null
+grep -F 'api --method PATCH repos/mateotiedra/alpha -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true' "$log" >/dev/null
 [[ -d "$tmp/default/alpha/alpha-1" && -d "$tmp/default/alpha/alpha-2" ]]
 
 : > "$log"
