@@ -44,25 +44,54 @@ esac
 GH
 chmod +x "$tmp/bin/gh"
 
+cat > "$tmp/bin/fzf" <<'FZF'
+#!/bin/sh
+set -eu
+input=$(cat)
+: "${FZF_CALLS:?}"
+call=1
+[ -f "$FZF_CALLS" ] && call=$(($(cat "$FZF_CALLS") + 1))
+printf '%s' "$call" > "$FZF_CALLS"
+if [ -n "${FZF_RESULTS:-}" ] && [ -s "$FZF_RESULTS" ]; then
+  result=$(sed -n "${call}p" "$FZF_RESULTS")
+  [ "$result" = '__cancel__' ] && exit 130
+  printf '%s\n' "$result"
+else
+  printf '%s\n' "$input" | sed -n '1p'
+fi
+FZF
+chmod +x "$tmp/bin/fzf"
+
 run_fresh() {
-  local directory="$1" name="$2" input="$3"
+  local directory="$1" name="$2" results="$3"
   mkdir -p "$directory"
-  (cd "$directory" && printf '%s' "$input" | HOME="$tmp/home" GH_LOG="$log" PATH="$tmp/bin:$PATH" "$command" "$name")
+  local calls="$directory/fzf-calls"
+  (cd "$directory" && HOME="$tmp/home" GH_LOG="$log" FZF_CALLS="$calls" FZF_RESULTS="$results" PATH="$tmp/bin:$PATH" "$command" "$name")
 }
 
-run_fresh "$tmp/default" alpha $'\n\n'
+run_fresh "$tmp/default" alpha ''
 grep -F 'repo create mateotiedra/alpha --public --source=alpha-0 --remote=origin --push' "$log" >/dev/null
 grep -F 'api --method PATCH repos/mateotiedra/alpha -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true' "$log" >/dev/null
 [[ -d "$tmp/default/alpha/alpha-1" && -d "$tmp/default/alpha/alpha-2" ]]
 
 : > "$log"
-run_fresh "$tmp/selected" beta $'2\n2\n'
+printf '%s\n' acme private > "$tmp/selected-results"
+run_fresh "$tmp/selected" beta "$tmp/selected-results"
 grep -F 'repo create acme/beta --private --source=beta-0 --remote=origin --push' "$log" >/dev/null
 
 : > "$log"
+printf '%s\n' private > "$tmp/org-results"
 mkdir "$tmp/org"
-(cd "$tmp/org" && printf '2\n' | HOME="$tmp/home" GH_LOG="$log" PATH="$tmp/bin:$PATH" "$command" delta --org beta)
+(cd "$tmp/org" && HOME="$tmp/home" GH_LOG="$log" FZF_CALLS="$tmp/org/fzf-calls" FZF_RESULTS="$tmp/org-results" PATH="$tmp/bin:$PATH" "$command" delta --org beta)
 grep -F 'repo create beta/delta --private --source=delta-0 --remote=origin --push' "$log" >/dev/null
+
+printf '%s\n' __cancel__ > "$tmp/cancel-results"
+mkdir "$tmp/cancel"
+if (cd "$tmp/cancel" && HOME="$tmp/home" GH_LOG="$log" FZF_CALLS="$tmp/cancel/fzf-calls" FZF_RESULTS="$tmp/cancel-results" PATH="$tmp/bin:$PATH" "$command" cancelled) >/dev/null 2>&1; then
+  print -u2 'cancelled selection unexpectedly succeeded'
+  exit 1
+fi
+[[ ! -e "$tmp/cancel/cancelled" ]]
 
 mkdir "$tmp/source"
 (

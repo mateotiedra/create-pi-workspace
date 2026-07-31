@@ -60,11 +60,23 @@ NODE
 
 require_github_auth() {
   command -v gh >/dev/null 2>&1 || { print -u2 'gh not found in PATH; required to create a GitHub repository'; exit 1; }
+  command -v fzf >/dev/null 2>&1 || { print -u2 'fzf not found in PATH; required for interactive selection'; exit 1; }
   gh auth status >/dev/null 2>&1 || { print -u2 'gh is not authenticated; run gh auth login first'; exit 1; }
 }
 
+select_visibility() {
+  selected_visibility="$(printf '%s\n' public private | fzf \
+    --height=~10 --layout=reverse --border --no-sort \
+    --prompt='Visibility> ' \
+    --header='Up/Down: navigate · Type: filter · Enter: select')" || {
+    print -u2 'visibility selection cancelled'
+    exit 1
+  }
+  [[ -n "$selected_visibility" ]] || { print -u2 'visibility selection cancelled'; exit 1; }
+}
+
 choose_fresh_repository() {
-  local login org_output choice
+  local login org_output
   local -a owners
 
   login="$(gh api user --jq .login)"
@@ -72,36 +84,16 @@ choose_fresh_repository() {
   org_output="$(gh api --paginate user/orgs --jq '.[].login')"
   owners=("$login" "${(@f)org_output}")
 
-  print -- 'GitHub owner:'
-  local i=1
-  for owner in "${owners[@]}"; do
-    if (( i == 1 )); then
-      print -- "  $i) $owner (default)"
-    else
-      print -- "  $i) $owner"
-    fi
-    (( i++ ))
-  done
-  print -n -- 'Select owner [1]: '
-  read -r choice || exit 1
-  choice="${choice:-1}"
-  if [[ ! "$choice" =~ '^[0-9]+$' ]] || (( choice < 1 || choice > ${#owners[@]} )); then
-    print -u2 'invalid owner selection'
-    exit 2
-  fi
-  selected_owner="${owners[$choice]}"
+  selected_owner="$(printf '%s\n' "${owners[@]}" | fzf \
+    --height=~10 --layout=reverse --border --no-sort \
+    --prompt='Owner> ' \
+    --header='Up/Down: navigate · Type: filter · Enter: select')" || {
+    print -u2 'owner selection cancelled'
+    exit 1
+  }
+  [[ -n "$selected_owner" ]] || { print -u2 'owner selection cancelled'; exit 1; }
 
-  print -- 'Repository visibility:'
-  print -- '  1) public (default)'
-  print -- '  2) private'
-  print -n -- 'Select visibility [1]: '
-  read -r choice || exit 1
-  choice="${choice:-1}"
-  case "$choice" in
-    1) selected_visibility='public' ;;
-    2) selected_visibility='private' ;;
-    *) print -u2 'invalid visibility selection'; exit 2 ;;
-  esac
+  select_visibility
 }
 
 apply_github_merge_policy() {
@@ -187,12 +179,7 @@ if [[ -z "$src" ]]; then
   if [[ -n "$org" ]]; then
     selected_owner="$org"
     print -- "GitHub owner: $selected_owner"
-    print -- 'Repository visibility:'
-    print -- '  1) public (default)'
-    print -- '  2) private'
-    print -n -- 'Select visibility [1]: '
-    read -r selected_visibility || exit 1
-    case "${selected_visibility:-1}" in 1) selected_visibility='public' ;; 2) selected_visibility='private' ;; *) print -u2 'invalid visibility selection'; exit 2 ;; esac
+    select_visibility
   else
     choose_fresh_repository
   fi
