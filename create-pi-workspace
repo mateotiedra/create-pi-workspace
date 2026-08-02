@@ -1,12 +1,14 @@
 #!/usr/bin/env zsh
-# Create a three-worktree development workspace and register it with Honcho.
+# Create and extend multi-worktree development workspaces registered with Honcho.
 
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
 
 usage() {
   print -u2 'usage: create-pi-workspace <repo-name> [--repo-url <git-url>] [--org <organization>]'
+  print -u2 '       create-pi-workspace add-worktree'
   print -u2 '  Without a source URL, creates a GitHub repository interactively.'
+  print -u2 '  add-worktree creates the next numbered worktree in the current workspace.'
 }
 
 validate_honcho_config() {
@@ -56,6 +58,185 @@ try {
   throw error;
 }
 NODE
+}
+
+find_workspace_root() {
+  local candidate="${PWD:A}" name
+
+  while true; do
+    name="${candidate:t}"
+    if [[ -f "$candidate/$name.code-workspace" && -d "$candidate/$name-0" ]] &&
+       git -C "$candidate/$name-0" rev-parse --git-dir >/dev/null 2>&1; then
+      print -r -- "$candidate"
+      return 0
+    fi
+    [[ "$candidate" == / ]] && break
+    candidate="${candidate:h}"
+  done
+  return 1
+}
+
+validate_code_workspace() {
+  local config_path="$1" primary_folder="$2"
+
+  node - "$config_path" "$primary_folder" <<'NODE'
+const fs = require("node:fs");
+const [configPath, primaryFolder] = process.argv.slice(2);
+try {
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("must contain a JSON object");
+  if (!Array.isArray(config.folders)) throw new Error('field "folders" must be an array');
+  if (!config.folders.some((folder) => folder && folder.path === primaryFolder)) {
+    throw new Error(`does not contain the primary folder ${primaryFolder}`);
+  }
+} catch (error) {
+  console.error(`invalid VS Code workspace ${configPath}: ${error.message}`);
+  process.exit(1);
+}
+NODE
+}
+
+add_code_workspace_folder() {
+  local config_path="$1" folder_name="$2"
+
+  node - "$config_path" "$folder_name" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const [configPath, folderName] = process.argv.slice(2);
+const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error(`${configPath} must contain a JSON object`);
+if (!Array.isArray(config.folders)) throw new Error(`${configPath} field "folders" must be an array`);
+if (!config.folders.some((folder) => folder && folder.path === folderName)) {
+  config.folders.push({ path: folderName });
+}
+const temporaryPath = path.join(path.dirname(configPath), `.${path.basename(configPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+const mode = fs.statSync(configPath).mode & 0o777;
+try {
+  fs.writeFileSync(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode });
+  fs.renameSync(temporaryPath, configPath);
+} catch (error) {
+  fs.rmSync(temporaryPath, { force: true });
+  throw error;
+}
+NODE
+}
+
+determine_default_branch() {
+  local repository="$1" base='' start_point=''
+
+  base="$(git -C "$repository" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  base="${base#origin/}"
+  if [[ -n "$base" ]]; then
+    if git -C "$repository" rev-parse --verify --quiet "refs/heads/$base^{commit}" >/dev/null; then
+      print -r -- "$base"
+      return 0
+    fi
+    start_point="origin/$base"
+    if git -C "$repository" rev-parse --verify --quiet "$start_point^{commit}" >/dev/null; then
+      print -r -- "$start_point"
+      return 0
+    fi
+  fi
+  base="$(git -C "$repository" branch --show-current)"
+  if [[ -n "$base" ]]; then
+    print -r -- "$base"
+    return 0
+  fi
+  for base in main master; do
+    if git -C "$repository" rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+      print -r -- "$base"
+      return 0
+    fi
+  done
+  return 1
+}
+
+next_worktree_name() {
+  local workspace_root="$1" repo="$2" repository="$3"
+  local entry name suffix branch
+  local -i max=0 value=0
+
+  for entry in "$workspace_root"/"$repo"-*(N); do
+    name="${entry:t}"
+    suffix="${name#$repo-}"
+    if [[ "$suffix" == <-> ]]; then
+      value=$(( 10#$suffix ))
+      (( value > max )) && max=$value
+    fi
+  done
+  for branch in "${(@f)$(git -C "$repository" for-each-ref --format='%(refname:short)' refs/heads/)}"; do
+    [[ "$branch" == "$repo-"* ]] || continue
+    suffix="${branch#$repo-}"
+    if [[ "$suffix" == <-> ]]; then
+      value=$(( 10#$suffix ))
+      (( value > max )) && max=$value
+    fi
+  done
+  print -r -- "$repo-$(( max + 1 ))"
+}
+
+rollback_added_worktree() {
+  local primary="$1" worktree_path="$2" worktree_name="$3" workspace_file="$4" workspace_backup="$5"
+  local honcho_config="$6" honcho_backup="$7" honcho_existed="$8"
+
+  cp -p -- "$workspace_backup" "$workspace_file" 2>/dev/null || true
+  if (( honcho_existed )); then
+    cp -p -- "$honcho_backup" "$honcho_config" 2>/dev/null || true
+  else
+    rm -f -- "$honcho_config"
+  fi
+  git -C "$primary" worktree remove --force "$worktree_path" >/dev/null 2>&1 || true
+  git -C "$primary" branch -D "$worktree_name" >/dev/null 2>&1 || true
+}
+
+add_worktree() {
+  local workspace_root repo primary workspace_file honcho_config base worktree_name worktree_path backup_dir
+  local -i honcho_existed=0
+
+  command -v git >/dev/null 2>&1 || { print -u2 'git not found in PATH'; exit 1; }
+  command -v node >/dev/null 2>&1 || { print -u2 'node not found in PATH; required to update workspace metadata'; exit 1; }
+  workspace_root="$(find_workspace_root)" || {
+    print -u2 'not inside a workspace created by create-pi-workspace'
+    exit 1
+  }
+  repo="${workspace_root:t}"
+  primary="$workspace_root/$repo-0"
+  workspace_file="$workspace_root/$repo.code-workspace"
+  honcho_config="${HOME}/.honcho/config.json"
+  validate_code_workspace "$workspace_file" "$repo-0"
+  validate_honcho_config "$honcho_config"
+  base="$(determine_default_branch "$primary")" || {
+    print -u2 "could not determine the default branch of $primary"
+    exit 1
+  }
+  worktree_name="$(next_worktree_name "$workspace_root" "$repo" "$primary")"
+  worktree_path="$workspace_root/$worktree_name"
+  backup_dir="$(mktemp -d "${TMPDIR:-/tmp}/create-pi-workspace.XXXXXXXX")"
+  cp -p -- "$workspace_file" "$backup_dir/workspace"
+  if [[ -f "$honcho_config" ]]; then
+    cp -p -- "$honcho_config" "$backup_dir/honcho"
+    honcho_existed=1
+  fi
+
+  if ! git -C "$primary" worktree add -b "$worktree_name" "$worktree_path" "$base" >/dev/null; then
+    rm -rf -- "$backup_dir"
+    exit 1
+  fi
+  if ! add_code_workspace_folder "$workspace_file" "$worktree_name" ||
+     ! register_honcho_worktrees "$honcho_config" "$repo" "$worktree_path"; then
+    rollback_added_worktree "$primary" "$worktree_path" "$worktree_name" \
+      "$workspace_file" "$backup_dir/workspace" "$honcho_config" "$backup_dir/honcho" "$honcho_existed"
+    rm -rf -- "$backup_dir"
+    print -u2 "could not register $worktree_name; rolled back the new worktree"
+    exit 1
+  fi
+  rm -rf -- "$backup_dir"
+
+  print -- ''
+  print -- "Created $worktree_path/ (branch: $worktree_name, base: $base)"
+  print -- "Updated $workspace_file"
+  print -- "Honcho project: $repo"
 }
 
 require_github_auth() {
@@ -132,6 +313,17 @@ resolve_github_slug() {
   }
   print -- "$resolved"
 }
+
+if [[ "${1:-}" == add-worktree ]]; then
+  shift
+  if (( $# )); then
+    [[ "$1" == -h || "$1" == --help ]] && (( $# == 1 )) && { usage; exit 0; }
+    usage
+    exit 2
+  fi
+  add_worktree
+  exit 0
+fi
 
 local repo='' src='' positional_src='' org='' selected_owner='' selected_visibility=''
 while (( $# )); do

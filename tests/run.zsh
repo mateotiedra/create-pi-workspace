@@ -14,6 +14,7 @@ assert_contains() {
 zsh -n "$command"
 help="$($command --help 2>&1)"
 assert_contains "$help" '--org <organization>'
+assert_contains "$help" 'create-pi-workspace add-worktree'
 if $command sample --org acme --repo-url https://example.test/repo.git >/dev/null 2>&1; then
   print -u2 '--org with --repo-url unexpectedly succeeded'
   exit 1
@@ -74,6 +75,58 @@ grep -F 'repo create mateotiedra/alpha --public --source=alpha-0 --remote=origin
 grep -F 'api --method PATCH repos/mateotiedra/alpha -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true' "$log" >/dev/null
 [[ -d "$tmp/default/alpha/alpha-1" && -d "$tmp/default/alpha/alpha-2" ]]
 
+(
+  cd "$tmp/default/alpha"
+  HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$command" add-worktree >/dev/null
+)
+[[ -d "$tmp/default/alpha/alpha-3" ]]
+git -C "$tmp/default/alpha/alpha-0" show-ref --verify --quiet refs/heads/alpha-3
+node - "$tmp/default/alpha/alpha.code-workspace" "$tmp/home/.honcho/config.json" "$tmp/default/alpha/alpha-3" <<'NODE'
+const fs = require("node:fs");
+const [workspacePath, honchoPath, worktreePath] = process.argv.slice(2);
+const workspace = JSON.parse(fs.readFileSync(workspacePath, "utf8"));
+if (!workspace.folders.some((folder) => folder.path === "alpha-3")) throw new Error("alpha-3 missing from VS Code workspace");
+const honcho = JSON.parse(fs.readFileSync(honchoPath, "utf8"));
+if (honcho.sessions[worktreePath] !== "alpha") throw new Error("alpha-3 missing from Honcho project");
+NODE
+
+(
+  cd "$tmp/default/alpha/alpha-1"
+  git -c commit.gpgsign=false -c user.name=test -c user.email=test@example.test commit --allow-empty --quiet -m 'worktree-only commit'
+  mkdir -p nested/directory
+  cd nested/directory
+  HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$command" add-worktree >/dev/null
+)
+[[ -d "$tmp/default/alpha/alpha-4" ]]
+[[ "$(git -C "$tmp/default/alpha/alpha-0" rev-parse alpha-4)" == "$(git -C "$tmp/default/alpha/alpha-0" rev-parse main)" ]]
+[[ "$(git -C "$tmp/default/alpha/alpha-0" rev-parse alpha-4)" != "$(git -C "$tmp/default/alpha/alpha-0" rev-parse alpha-1)" ]]
+
+mkdir "$tmp/fail-bin"
+real_node="$(command -v node)"
+cat > "$tmp/fail-bin/node" <<'NODE_FAIL'
+#!/bin/sh
+set -eu
+: "${NODE_CALLS:?}" "${NODE_REAL:?}"
+call=1
+[ -f "$NODE_CALLS" ] && call=$(($(cat "$NODE_CALLS") + 1))
+printf '%s' "$call" > "$NODE_CALLS"
+[ "$call" -eq 4 ] && exit 42
+exec "$NODE_REAL" "$@"
+NODE_FAIL
+chmod +x "$tmp/fail-bin/node"
+if (
+  cd "$tmp/default/alpha"
+  HOME="$tmp/home" NODE_CALLS="$tmp/node-calls" NODE_REAL="$real_node" \
+    PATH="$tmp/fail-bin:$tmp/bin:$PATH" "$command" add-worktree
+) >/dev/null 2>&1; then
+  print -u2 'add-worktree unexpectedly succeeded when Honcho update failed'
+  exit 1
+fi
+[[ ! -e "$tmp/default/alpha/alpha-5" ]]
+! git -C "$tmp/default/alpha/alpha-0" show-ref --verify --quiet refs/heads/alpha-5
+! grep -F '"path": "alpha-5"' "$tmp/default/alpha/alpha.code-workspace" >/dev/null
+! grep -F "$tmp/default/alpha/alpha-5" "$tmp/home/.honcho/config.json" >/dev/null
+
 : > "$log"
 printf '%s\n' acme private > "$tmp/selected-results"
 run_fresh "$tmp/selected" beta "$tmp/selected-results"
@@ -96,12 +149,21 @@ fi
 mkdir "$tmp/source"
 (
   cd "$tmp/source"
-  git init --initial-branch=main --quiet
+  git init --initial-branch=develop --quiet
   git -c user.name=test -c user.email=test@example.test commit --allow-empty --quiet -m initial
+  git switch --quiet -c main
+  git -c user.name=test -c user.email=test@example.test commit --allow-empty --quiet -m 'main-only commit'
+  git switch --quiet develop
 )
 mkdir "$tmp/clone"
 clone_output="$(cd "$tmp/clone" && HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$command" gamma "$tmp/source")"
 assert_contains "$clone_output" 'Non-GitHub clone; skipping GitHub repository settings.'
+(
+  cd "$tmp/clone/gamma/gamma-2"
+  HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$command" add-worktree >/dev/null
+)
+[[ "$(git -C "$tmp/clone/gamma/gamma-0" rev-parse gamma-3)" == "$(git -C "$tmp/clone/gamma/gamma-0" rev-parse develop)" ]]
+[[ "$(git -C "$tmp/clone/gamma/gamma-0" rev-parse gamma-3)" != "$(git -C "$tmp/clone/gamma/gamma-0" rev-parse origin/main)" ]]
 
 [[ -L /home/daap/.local/bin/create-pi-workspace ]]
 [[ "$(readlink /home/daap/.local/bin/create-pi-workspace)" == "$root/create-pi-workspace" ]]
